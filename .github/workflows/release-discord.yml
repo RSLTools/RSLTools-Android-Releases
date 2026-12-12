@@ -1,0 +1,68 @@
+name: Notify Discord on Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: release-discord
+      cancel-in-progress: false
+    steps:
+      # La CI de RSL-Android-Extractor crée la release avec son APK en une seule commande : on
+      # attend tout de même que le corps et l'APK soient servis avant d'annoncer la version.
+      - name: Wait until release is ready (body + apk)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -e
+          api="https://api.github.com/repos/$REPO/releases/tags/$TAG"
+          release=""
+          for i in {1..20}; do
+            release=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api")
+            body_len=$(jq -r '.body // ""' <<<"$release" | wc -c)
+            apk_url=$(jq -r '[.assets[] | select(.name | endswith(".apk"))][0].browser_download_url // empty' <<<"$release")
+            if [ "$body_len" -gt 5 ] && [ -n "$apk_url" ]; then echo "Release OK"; break; fi
+            echo "Release incomplete, retry $i/20…"; sleep 30
+            if [ "$i" -eq 20 ]; then echo "Timeout waiting release"; exit 1; fi
+          done
+
+          for i in {1..20}; do
+            code=$(curl -L -s -o /dev/null -w "%{http_code}" "$apk_url")
+            if [ "$code" = "200" ]; then echo "APK OK (200)"; break; fi
+            echo "APK $code, retry $i/20…"; sleep 30
+            if [ "$i" -eq 20 ]; then echo "Timeout waiting APK"; exit 1; fi
+          done
+
+          jq -r '.body // ""' <<<"$release" > body.txt
+
+      - name: Post release to Discord
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TAG: ${{ github.event.release.tag_name }}
+          URL: ${{ github.event.release.html_url }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then echo "DISCORD_WEBHOOK_URL absent : pas d'annonce"; exit 0; fi
+          body_trunc="$(head -c 1800 body.txt)"
+          year="$(date -u +%Y)"
+          jq -n --arg title "Mise à jour Android disponible ($TAG)" \
+                --arg url "$URL" \
+                --arg desc "$body_trunc" \
+                --arg year "$year" \
+                '{
+                  username: "RSLTools - Mise à jour",
+                  allowed_mentions: { parse: [] },
+                  embeds: [{
+                    title: $title, url: $url, description: $desc,
+                    color: 52336, footer: { text: ("© RSLTools " + $year) },
+                    timestamp: (now | todate)
+                  }]
+                }' \
+          | curl -sS -H 'Content-Type: application/json' -X POST -d @- "$WEBHOOK_URL"
